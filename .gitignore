@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.DS_Store
+.venv/
+# raw RPLAN images are not redistributed (see README, Data)
+data/rplan_raw/
+# outputs of the verification run and intermediate test outputs
+results/*_verify*
+results/masks_verify/
+results/test_mps.csv
+results/masks_mps/
+# LaTeX build files
+report/*.aux
+report/*.log
+report/*.out
+report/*.xdv
