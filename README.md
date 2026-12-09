@@ -43,6 +43,9 @@ http://staff.ustc.edu.cn/~fuxm/projects/DeepLayout/index.html; extract the image
 `data/rplan_raw/dataset/floorplan_dataset/<id>.png` to rebuild the graphs with
 `scripts/build_dataset.py`.
 
+The evaluation data (input graphs, split ids, per-layout results and output masks) are also
+in the `floorplan_dataset` folder on Google Drive: https://drive.google.com/drive/folders/1mEWw7FhSQrQ-R1oXDGVDLfkROF0gVKnx
+
 `data/graphs.pkl` holds the converted input graphs for exactly the plans used in the
 experiments (enough to rerun every method). RPLAN ground-truth room masks are kept only for
 the five plans shown in Figure 4, so that figure can be redrawn; no other RPLAN image content is
