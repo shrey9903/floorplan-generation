@@ -1,0 +1,473 @@
+% CIS*6050*01 Neural Networks, Fall 2026 -- final report.
+% Build: tectonic -X compile main.tex   (or pdfLaTeX + BibTeX on Overleaf)
+\documentclass[11pt]{article}
+\usepackage[preprint]{tmlr}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{url}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+
+% Marks every place that still needs a measured number. The final version must contain none.
+\newcommand{\pending}[1]{\textcolor{red}{\textbf{[PENDING: #1]}}}
+
+\title{Evaluating and Improving Constraint Satisfaction in\\
+Neural-Network-Based Floorplan Generation}
+\author{\name Shrey Dharmeshbhai Patel \\
+        \addr Student ID: 1458703\\
+        School of Computer Science, University of Guelph\\
+        CIS*6050*01 Neural Networks --- Fall 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Graph-conditioned floorplan generators such as House-GAN++ receive a bubble diagram---room types
+and the doors that should connect them---and output one mask per room. Their usual evaluation
+scores realism, diversity and graph compatibility, but not how often a layout breaks the
+constraints a designer asked for. We measure three such failures on 150 held-out RPLAN graphs
+(three noise seeds each): overlapping rooms, requested door connections that are not realised,
+and missing rooms. We then compare three test-time corrections that leave the pretrained
+generator frozen: a non-neural geometric fix, best-of-$K$ resampling of the generator's noise,
+and a gradient search over all of the generator's noise inputs on a differentiable constraint
+loss. Because best-of-$K$ is given the same generator compute as the gradient search, it tests
+whether the gradient carries useful information or whether the gain comes from simply trying
+more samples. The released model satisfies every checked constraint in only 62.9\% of
+layouts (56.9\% on the probably unseen 8-room plans), mostly because a requested door
+connection is not realised or a room vanishes. Gradient noise search raises this to 90.0\% (+27.1 points, 95\% confidence interval (CI) [+22.4, +31.8]),
+but best-of-24 resampling at the same total compute reaches 97.3\%, and the paired difference
+(search minus resampling, $-7.3$ [$-10.2$, $-4.4$]) shows that the gradient does \emph{not} beat
+trying more samples; its one advantage is that it keeps layout diversity closer to the
+baseline. The geometric fix removes all overlap but adds only +5.1 points. We also find that
+searching only the final refinement pass has almost no effect, because once every room mask is
+given back to the generator its noise input is nearly ignored.
+\end{abstract}
+
+% =====================================================================
+\section{Introduction}
+\label{sec:introduction}
+
+A residential floorplan generator is useful to a designer only if it does what was asked. A
+bubble diagram states which rooms exist and which rooms a door should join; a generated layout
+can look plausible while two bedrooms overlap, a requested kitchen--living-room door has no shared
+wall to sit in, or a small bathroom vanishes altogether. House-GAN \citep{nauata2020housegan}
+and its successor House-GAN++ \citep{nauata2021houseganpp} condition a generative adversarial
+network (GAN; \citealp{goodfellow2014gan}) on such a graph and are evaluated with realism, diversity measured by the Fr\'echet Inception Distance (FID),
+and a ``compatibility'' graph edit distance (GED) between the requested and the generated graph. These summaries do not say how often a
+single generated layout violates a specific request, which is what matters when one layout is
+handed to a person.
+
+This project asks: \textbf{How often does the pretrained House-GAN++ violate its input
+constraints, and can a test-time correction that uses the frozen network---rather than
+geometric post-processing---reduce those violations without collapsing diversity?} The
+neural question underneath is whether the gradient of a constraint loss with respect to the
+generator's noise is informative. House-GAN++ runs its generator eleven times in a chain, feeding
+each pass's masks back as input; if this chain is too irregular, a gradient step is no better
+than drawing a fresh sample, and the cheaper resampling control should match it.
+
+\paragraph{Contributions.} (i) A converter from raw RPLAN images \citep{wu2019rplan} to
+House-GAN++ input graphs, validated against the official released graphs, and a reproducible
+constraint audit of the released checkpoint on two held-out groups (Section~\ref{sec:design}).
+(ii) A differentiable re-implementation of House-GAN++ inference that is numerically identical
+to the official loop, enabling gradient search over all 11 passes' noise
+(Section~\ref{sec:method}). (iii) A controlled comparison of gradient search against a
+compute-matched resampling control, a geometric control and an ablation of the loss
+(Section~\ref{sec:results}). (iv) A mechanism observation: the final refinement pass largely
+ignores its noise, so search must act on earlier passes. Everything except the pretrained
+generator and the RPLAN data is my own implementation; reused material is listed in
+Appendix~\ref{app:ai}.
+
+% =====================================================================
+\section{Background and related work}
+\label{sec:related}
+
+\paragraph{Graph-constrained layout GANs.} House-GAN \citep{nauata2020housegan} represents a
+house as a graph whose nodes are rooms and whose edges mark adjacency. Its generator is a
+\emph{convolutional message passing network} (Conv-MPN; \citealp{zhang2020convmpn}): each node
+holds a feature map rather than a vector, and in each message-passing layer node $v$ pools the
+feature maps of its graph neighbours separately for positive edges ($+1$, ``should connect'')
+and negative edges ($-1$, ``should not''),
+\begin{equation}
+  \mathbf{f}_v \leftarrow \mathrm{CNN}\Bigl(\bigl[\,\mathbf{f}_v\;;\;\textstyle\sum_{u\in
+  N^{+}(v)}\mathbf{f}_u\;;\;\sum_{u\in N^{-}(v)}\mathbf{f}_u\,\bigr]\Bigr),
+  \label{eq:convmpn}
+\end{equation}
+where $[\,\cdot\,;\,\cdot\,]$ concatenates channels. Constraints therefore enter only through
+which feature maps are summed; nothing in the architecture forbids two masks from occupying the
+same pixels. House-GAN++ \citep{nauata2021houseganpp} adds doors as graph nodes and turns the
+generator into a \emph{refinement} network: alongside each node's noise $\mathbf{z}_v$ and type it
+receives a previous mask and a binary ``fixed'' flag, and at test time it is run repeatedly,
+fixing more room types each round. Graph2Plan \citep{hu2020graph2plan} instead retrieves a
+layout graph and regresses room boxes inside a given boundary. \citet{park2024quality} assess
+relational-GAN layouts against practical design rules and report frequent rule violations,
+which motivates measuring constraint satisfaction per layout.
+
+\paragraph{Optimising a generator's input.} Searching the latent space of a frozen generator to
+satisfy a criterion is an established idea: \citet{bojanowski2018glo} optimise per-image latent
+codes, and \citet{engel2018latent} learn to steer latents toward attribute constraints. In both
+the generator is a single feed-forward map. Here the ``latent'' is the noise of 11 chained
+passes, each of which consumes the previous pass's output, and our question is whether
+gradients through that chain help at all compared with resampling.
+
+\paragraph{What this project adds.} I do not propose a new generator. I measure the released
+model's constraint failures on held-out plans, and test one specific mechanism---gradient
+information through the refinement chain---against controls that isolate it.
+
+% =====================================================================
+\section{Method}
+\label{sec:method}
+
+\subsection{Model and inference (frozen, reused)}
+The generator $G$ is the released House-GAN++ checkpoint (Conv-MPN generator, about 0.6M
+parameters; weights unchanged). A graph has $n$ nodes with types $t_v$ (nine room types, a
+front door, interior doors) and a triple $(u,\pm1,v)$ for every node pair. Official inference
+(\texttt{test.py}) is a chain of passes,
+\begin{align}
+  \mathbf{M}^{(0)} &= G\bigl(\mathbf{Z}^{(0)},\,\mathbf{-1},\,\mathbf{0};\,\text{graph}\bigr),\label{eq:pass0}\\
+  \mathbf{M}^{(k)} &= G\bigl(\mathbf{Z}^{(k)},\,\mathbf{F}_k\odot\mathbf{M}^{(k-1)}-(1-\mathbf{F}_k),
+  \,\mathbf{F}_k;\,\text{graph}\bigr),\qquad k=1,\dots,10,\label{eq:passk}
+\end{align}
+where $\mathbf{Z}^{(k)}\in\mathbb{R}^{n\times128}$ is fresh Gaussian noise, $\mathbf{M}^{(k)}\in
+\mathbb{R}^{n\times64\times64}$ are mask maps, and $\mathbf{F}_k\in\{0,1\}^n$ fixes every node
+whose type is among the first $k$ distinct types present. The layout is $\mathbf{M}^{(10)}>0$.
+I re-implemented this loop so that it is differentiable in
+$\mathbf{Z}=(\mathbf{Z}^{(0)},\dots,\mathbf{Z}^{(10)})$; on ten graphs it reproduces the
+official loop exactly (maximum absolute difference 0). One implementation detail matters for
+the loss: the official decoder requests a final \texttt{tanh}, but the helper that builds it
+ignores that argument, so $\mathbf{M}$ is unbounded (about $[-1.5,1.5]$ in practice).
+
+\subsection{Differentiable constraint loss (my implementation)}
+With soft occupancy $s_v=\sigma(4\,\mathbf{M}_v)$ (equal to $0.5$ exactly at the hard threshold)
+and room set $R$,
+\begin{equation}
+  \begin{aligned}
+  \mathcal{L}(\mathbf{Z}) ={}&
+  \underbrace{\frac{\sum_{p}\sum_{u<v\in R}s_u(p)s_v(p)}{\sum_p\sum_{v\in R}s_v(p)}}_{\text{overlap}}
+  + \underbrace{\sum_{(u,v)\in E^{+}_{RR}}\!\bigl[\tau-T_{uv}\bigr]_+}_{\text{connections}}
+  + \underbrace{\tfrac12\!\sum_{(u,d)\in E^{+}_{RD}}\!\bigl[\tau-T_{ud}\bigr]_+}_{\text{doors}}\\
+  &+ \underbrace{\sum_{v\in R}\frac{[a_{\min}-\textstyle\sum_p s_v(p)]_+}{a_{\min}}}_{\text{missing rooms}}
+  + \underbrace{\lambda\,\|\mathbf{Z}\|^2}_{\text{prior}} ,
+  \end{aligned}
+  \label{eq:loss}
+\end{equation}
+where $T_{uv}=\max_p\,(\mathrm{maxpool}_{3\times3}\,s_u)(p)\,s_v(p)$ is a soft ``touching'' score
+(1-pixel dilation), $E^{+}_{RR}$ are requested room--room connections, $E^{+}_{RD}$ door--room
+attachments, $\tau=0.5$, $a_{\min}=12$ pixels and $\lambda=10^{-3}$ (per node and pass) keeps
+$\mathbf{Z}$ near its Gaussian prior, standing in for a realism term because the release contains
+no discriminator. Room--room pairs that share a wall without a door are \emph{not} penalised:
+in RPLAN most neighbouring rooms share walls.
+
+\subsection{Corrections compared}
+All methods start from the same noise $\mathbf{Z}_0$ for a given (plan, seed), so comparisons are
+paired.
+\begin{itemize}
+  \item \textbf{HG++ (baseline):} official inference with $\mathbf{Z}_0$.
+  \item \textbf{Geometric fix (non-neural control):} every pixel claimed by several rooms is
+  given to the room with the largest $\mathbf{M}_v$; removes overlap by construction.
+  \item \textbf{Best-of-$K$ (neural, no gradient):} evaluate $\mathbf{Z}_0$ and $K-1$ further
+  noise draws; keep the layout with the lowest $\mathcal{L}$ (without the prior term).
+  $K=24$ matches the wall-clock cost of the search below.
+  \item \textbf{Noise search (main method):} Adam \citep{kingma2015adam} on all of $\mathbf{Z}$
+  (lr $0.005$, 10 steps), starting at $\mathbf{Z}_0$; keep the iterate with the lowest
+  constraint loss.
+  \item \textbf{Ablation:} noise search with only the overlap and missing-room terms.
+\end{itemize}
+Figure~\ref{fig:overview} summarises the inference chain and where each correction acts.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{../figures/fig_overview.png}
+\caption{The frozen generator is run as a chain of 11 passes (eqs.~\ref{eq:pass0}--\ref{eq:passk}),
+each re-reading the previous masks and drawing its own noise $\mathbf{Z}^{(k)}$. The geometric fix
+edits the final layout; best-of-$K$ redraws all noise and keeps the lowest-loss layout; noise
+search back-propagates the constraint loss (eq.~\ref{eq:loss}) through all 11 passes to update
+$\mathbf{Z}$. Generator weights never change.}
+\label{fig:overview}
+\end{figure}
+
+% =====================================================================
+\section{Experimental design}
+\label{sec:design}
+
+\paragraph{Data.} RPLAN \citep{wu2019rplan} contains 80,788 professionally designed apartment
+plans as 256$\times$256 label images. I convert each plan to a House-GAN++ graph: rooms are the
+instance regions, doors the connected components of door pixels (adjacent double doors are split
+when each half joins a different room pair), and two rooms are connected when an interior door
+touches both, which matches the semantics of the released House-GAN++ graphs. On the six plans
+for which official graphs are released, the converter reproduces room types, door counts and
+door connections exactly. From a fixed random sample of 9,000 plans (all converted successfully)
+I draw disjoint splits: \textbf{dev} (120 plans) for every choice of loss weights, step size and
+step count, and \textbf{test} (75 plans with 8 rooms and 75 with 5--7 rooms, the first 75 of each group in the fixed order), used once.
+
+\paragraph{Exposure.} The checkpoint was trained on RPLAN by its authors; which plans were used
+is not documented. The official training split excludes graphs with exactly 8 rooms by default
+(\texttt{target\_set=8}), so the 8-room group is \emph{probably} unseen; the 5--7-room group may
+contain training plans. Results are reported separately for the two groups.
+
+\paragraph{Metrics.} On hard masks at 64$\times$64: \emph{overlap rate}, the share of layouts in
+which more than 1\% of room-covered pixels are covered by two or more rooms (primary);
+\emph{connection satisfaction}, the share of requested room--room connections whose masks touch
+(primary); door attachment; missing rooms ($<4$ pixels); \emph{all satisfied} (no overlap, every
+connection, no missing room); rectangularity (room area over bounding-box area; RPLAN rooms are
+nearly rectangular) as a realism proxy; \emph{diversity}, the mean over pairs of seeds of
+$1-$mean per-room IoU for the same graph; and wall-clock time.
+
+\paragraph{Replication and uncertainty.} The generator is fixed, so variation comes from the noise
+and from the plans. Each method runs with three seeds per plan; I report the metric averaged
+over plans for each seed, as mean $\pm$ standard deviation over the three seeds, and for each
+method a paired difference to the baseline with a 95\% bootstrap interval over plans (10,000
+resamples).
+
+\paragraph{What would weaken the hypothesis.} If best-of-$K$ matches or beats noise search at
+equal compute, gradients through the chain add nothing beyond resampling. If the geometric fix
+matches the neural corrections on every metric, the neural component is unnecessary for these
+constraints. If a correction raises satisfaction but sharply lowers diversity or
+rectangularity, it trades one property for another.
+
+\paragraph{Resources.} One Apple M2 laptop (8 GB), PyTorch 2.15 on the MPS backend. The generator
+is compute-bound (about 0.07\,s per node per pass; neither batching graphs nor half precision
+helped), so one baseline layout takes about 1\,s and one noise search about 30\,s. This budget
+fixed the test size and the 10-step search; the full test run took about 8 hours of generator time (sum of per-layout times;
+Appendix~\ref{app:repro}).
+
+% =====================================================================
+\section{Results and analysis}
+\label{sec:results}
+
+Table~\ref{tab:main} gives every metric per test group, Table~\ref{tab:diff} the paired
+differences over all 150 plans, Figure~\ref{fig:metrics} the three headline metrics and
+Figure~\ref{fig:examples} example layouts and Figure~\ref{fig:diagnosis} the failure modes of
+the baseline and the dev check on which noise to search. All numbers are produced by
+\texttt{scripts/analyze.py}, \texttt{make\_tables.py} and \texttt{failure\_modes.py} from the
+per-layout results; none is typed by hand.
+
+\begin{table}[t]
+\centering
+\caption{Constraint satisfaction per method and test group. Percentages of layouts (overlap,
+all satisfied) or of requested pairs (Conn.: room--room door connections; Door: door--room
+attachments); Miss.: missing rooms per layout; Rect.: rectangularity; Div.: diversity across
+seeds ($1-$IoU, \%); Time: median seconds per layout. Mean $\pm$ s.d.\ over three seeds (the
+overlap-only ablation ran one seed, so it has no s.d.\ or diversity).}
+\label{tab:main}
+\small\setlength{\tabcolsep}{3.5pt}
+\resizebox{\textwidth}{!}{\input{table_main.tex}}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Paired differences in percentage points over all 150 test plans (plan-level mean over
+seeds), with 95\% bootstrap intervals over plans. Negative overlap and positive satisfaction
+are better. The lower block is the central control: noise search minus best-of-$K$.}
+\label{tab:diff}
+\small\setlength{\tabcolsep}{3.5pt}
+\resizebox{\textwidth}{!}{\input{table_diff.tex}}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{../figures/fig_metrics.png}
+\caption{Headline metrics over all 150 test plans; bars are the mean over three seeds and
+whiskers one standard deviation across seeds (one seed for the overlap-only ablation).}
+\label{fig:metrics}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{../figures/fig_diagnosis.png}
+\caption{(a) Failure modes of the 167 failing baseline layouts (of 450); one layout can fail in
+several ways, so the bars do not sum to 100\%. (b) Mean constraint loss on 8 dev plans before
+search, after searching only the final pass's noise, and after searching all 11 passes
+(\texttt{results/RUNS.md}, run 3).}
+\label{fig:diagnosis}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.82\textwidth]{../figures/fig_examples.png}
+\caption{Layouts for seed 0 of the first two 8-room and first two 5--7-room test plans whose
+baseline layout fails a check, plus the first passing plan (bottom row), chosen by rule in
+\texttt{make\_figures.py}. Black marks overlap; below each layout, the overlap share of covered
+pixels and the share of requested connections met. Ground truth is shown for reference only;
+no method is asked to reproduce it.}
+\label{fig:examples}
+\end{figure}
+
+\paragraph{(a) How often and how the baseline fails.} The released model satisfies every check in
+62.9\% of layouts (56.9\% on 8-room plans, 68.9\% on 5--7-room plans). Once the refinement
+chain has run, overlap is not the main problem: 8.0\% of layouts overlap, against 51.3\% after
+the first pass alone, so the chain is itself an effective correction (single pass: 25.3\% all
+satisfied). The dominant failures are relational. Of the 167 failing baseline layouts, 83\%
+miss at least one requested connection and 59\% lose a room entirely; only 22\% overlap
+(Figure~\ref{fig:diagnosis}a). A
+typical failure (Figure~\ref{fig:examples}, rows 1--2) is a room whose door touches the living
+room but not the room itself, or a small room squeezed to nothing.
+
+\paragraph{(b) Gradient search does not beat resampling.} Both neural corrections improve on the
+baseline substantially: noise search by +27.1 points of all-satisfied [+22.4, +31.8] and
+best-of-24 by +34.4 [+29.8, +39.1]. The two use the same total generator time (3.41 versus 3.44
+hours over 450 layouts; median 21.9\,s versus 25.3\,s per layout), so the comparison is fair.
+Paired by plan, noise search is \emph{worse} than best-of-$K$: $-7.3$ points [$-10.2$, $-4.4$] on
+all-satisfied, $-0.9$ on connections and $-3.5$ on door attachments, all with intervals that
+exclude zero. By the criterion fixed in Section~\ref{sec:design}, the hypothesis that gradients
+through the refinement chain carry useful information beyond resampling is not supported at
+this budget. Noise search is also less stable across seeds (s.d.\ 4.1 versus 0.7 points).
+
+\paragraph{(c) Geometry alone fixes little.} Reassigning contested pixels removes all overlap by
+construction but raises all-satisfied by only +5.1 points [+2.9, +7.3]: it cannot create a
+missing connection or restore a vanished room, which are most failures. Applied after noise
+search it removes the remaining overlap (93.1\% all satisfied), still below best-of-$K$
+($-4.2$ [$-7.1$, $-1.3$]). The neural component is needed for the relational constraints, but
+its gradient is not.
+
+\paragraph{(d) Ablation: the loss terms do what they target.} Searching with only the overlap and
+missing-room terms (one seed) removes all overlap but leaves connection satisfaction unchanged
+($-0.4$ [$-1.9$, $+1.1$]), and its all-satisfied gain is not distinguishable from zero (+4.4
+[$-2.7$, $+11.3$]). The connection and door terms produce the improvement. They also pull rooms
+together, which is why full noise search leaves more overlap (4.2\%) than the ablation (0\%) or
+best-of-$K$ (2.7\%).
+
+\paragraph{(e) Diversity and realism.} Best-of-$K$ pays for its higher satisfaction with
+diversity: picking the lowest-loss sample out of 24 makes the three seeds' layouts more similar
+($-4.2$ points [$-5.9$, $-2.5$] against the baseline). Noise search stays near its starting noise
+and keeps diversity at the baseline level ($-0.4$ [$-1.1$, $+0.3$]; +3.8 [+2.2, +5.5] over
+best-of-$K$). Rectangularity does not fall for any method; best-of-$K$ raises it by 2.1 points.
+In plain terms, noise search keeps the variety of the baseline's layouts, while best-of-$K$ makes
+the layouts for different seeds more alike. Noise search therefore sits at a different point on the satisfaction--diversity trade-off
+rather than being simply dominated, although its diversity advantage (4 points) is smaller than
+its satisfaction deficit (7 points).
+
+\paragraph{(f) Held-out size versus 5--7 rooms.} All methods are worse on the 8-room plans, which
+are probably absent from training: the baseline satisfies 56.9\% versus 68.9\%, noise search
+86.2\% versus 93.8\%. The gap between noise search and best-of-$K$ is larger on 8-room plans
+($-9.3$ [$-14.2$, $-4.9$]) than on 5--7-room plans ($-5.3$ [$-8.4$, $-2.2$]). On 8-room plans the
+search does not reliably reduce overlap ($-3.6$ [$-8.4$, $+1.3$]); adding the geometric fix
+brings it to 91.6\%, an interval that includes best-of-$K$'s 95.6\% ($-4.0$ [$-8.4$, $+0.9$]).
+The direction of every conclusion is the same in both groups.
+
+\paragraph{Where the remaining failures are.} Best-of-$K$ leaves 12 failing layouts out of 450,
+all of them small overlaps above the 1\% tolerance. Noise search leaves 45, of which 56\% miss a
+connection, 47\% lose a room and 42\% overlap: when no step lowers the loss, the search returns
+a layout still close to the baseline's failure.
+
+
+\paragraph{The final pass ignores its noise.} On 8 dev plans, searching only
+$\mathbf{Z}^{(10)}$ (30 steps, two step sizes) left the constraint loss essentially unchanged
+(mean 0.272 to 0.271), whereas searching all passes reduced it to 0.090 in 10 steps
+(Figure~\ref{fig:diagnosis}b). In the
+last passes every room is fixed and its previous mask is given, so the generator mostly copies
+that mask; constraint-relevant variation is decided in early passes. Searching all passes was
+also irregular: fewer than half of the Adam steps lowered the loss, so the method returns its
+best iterate rather than the last.
+
+% =====================================================================
+\section{Discussion and limitations}
+\label{sec:discussion}
+
+Why does a gradient lose to random restarts here? Three observations point to the
+same cause. First, fewer than half of the Adam steps on dev lowered the loss, so the objective
+seen through 11 chained passes is rough at the scale of one step. Second, the decisive choices
+(which rooms meet) are made in early passes, and their effect on the final masks is mediated by
+thresholded masks that are fed back; small noise changes either do nothing or move a room
+abruptly, which is where local gradients help least. Third, best-of-$K$ explores 24 independent
+layouts while 10 search steps explore the neighbourhood of one; with a 63\% base success rate,
+at least one of 24 fresh samples is very likely to satisfy everything. The constraint landscape
+of House-GAN++ seems to reward breadth over local refinement.
+
+The search still has a use: it improves the layout the user already has instead of replacing
+it, and so preserves variety across seeds. To repair a specific layout or keep the
+generator's diversity, gradient search is the better tool; to obtain a constraint-satisfying
+layout at fixed compute, resampling is.
+
+The results also qualify how House-GAN++ is usually evaluated. Aggregate compatibility scores
+hide that about one layout in three breaks a request, and that most of these are missing
+connections rather than overlaps. Measuring per-layout satisfaction, separately for a probably
+held-out size, changes which correction looks useful: a geometric overlap fix, the obvious first
+step, addresses the least common failure.
+
+\paragraph{Limitations.} The test set is 150 plans with three seeds each, limited by compute; small
+differences between methods will have wide intervals. The noise search uses 10 steps and one
+step size chosen on dev; a longer search could behave differently. Without the released
+discriminator there is no learned realism score, and rectangularity is only a proxy. All
+metrics are computed at the generator's 64$\times$64 resolution, where a 1-pixel tolerance
+corresponds to roughly 4\,px at RPLAN scale. The graph converter is validated on only six plans
+with official graphs. Results concern RPLAN-style apartments and may not transfer to other
+building types.
+
+\paragraph{Decisions changed by evidence.} (1) The proposal planned a geometric correction as the
+main method. Because the course asks for a central neural component, I made the geometric fix a
+control and added the noise search and the compute-matched best-of-$K$ control. (2) I first
+counted two rooms as adjacent when they shared a wall; validation against the official graphs
+showed that House-GAN++ connects rooms only through doors, so I changed the converter and the
+metric. (3) I first planned to search only the final pass, because it is cheaper; the dev
+evidence above showed that this has no effect, so the search covers all passes.
+
+\section{Conclusion}
+The pretrained House-GAN++ violates at least one input constraint in about 37\% of
+layouts on held-out RPLAN graphs (43\% on 8-room plans), mostly by failing to realise requested
+door connections or by dropping rooms; overlap is rarer. A test-time correction that uses the
+frozen network does reduce these violations without lowering rectangularity: gradient search
+over all refinement passes raises full satisfaction from 62.9\% to 90.0\% while keeping
+diversity. At equal compute, however, resampling the noise 24 times and keeping the best layout
+does better (97.3\%). On this evidence the gradient through the refinement chain adds no
+information beyond what more samples provide, and its advantage is limited to diversity. The
+geometric fix alone is not sufficient. The most useful next experiment is a hybrid that spends
+the same budget on a few resampled starts, each refined by a short search, with a sweep of step
+count and step size on dev, to test whether breadth and local refinement are complementary.
+
+\clearpage
+\bibliography{references}
+\bibliographystyle{tmlr}
+
+\clearpage
+\appendix
+\section{AI assistance, reused work, and contribution}
+\label{app:ai}
+\paragraph{AI assistance.} Claude (Anthropic; Claude Code, model Claude Opus 5.5) was used for
+coding, running experiments, analysis and drafting this report: it wrote the RPLAN converter,
+the differentiable inference loop, the metrics, the correction methods, the analysis and figure
+scripts, and a first draft of the text. Verification: the converter was checked against the
+six official House-GAN++ graphs; the differentiable loop against the official inference code
+(\texttt{tests/test\_equivalence.py}, exact match); every number in this report is recomputed by
+\texttt{scripts/analyze.py} from the per-layout file \texttt{results/test.csv}.
+Before submission I read the whole report and checked that I can explain each claim and method; responsibility for the submitted work is mine.
+
+\paragraph{Reused work.} House-GAN++ generator code and released checkpoint (Nauata et al.;
+GPL-3.0, research use only), unchanged, in \texttt{third\_party/houseganpp}. RPLAN data
+\citep{wu2019rplan}, used under its access terms and not redistributed. This topic overlaps with
+my ENGG6090 (Fundamentals of AI, Fall 2026) project proposal on floorplan generation
+at the level of topic only. The ENGG6090 project is a literature survey with no implementation or experiments; no code, experiments, results or text are shared, and everything reported here was done for CIS*6050.
+
+\section{Reproducibility and resources}
+\label{app:repro}
+Code snapshot, pinned dependencies (\texttt{requirements.txt}), seeds and commands are in the
+submitted archive; \texttt{README.md} gives a 3-minute verification run and the exact
+main-experiment commands. Noise for (plan $p$, seed $s$, draw $k$) is generated with seed
+$1000p+100s+k$. Hardware: Apple M2, 8\,GB, macOS; no paid services.
+
+\paragraph{Run log.} \texttt{results/RUNS.md} lists every run. The main test run
+(\texttt{scripts/run\_test.sh}: 150 plans $\times$ 3 seeds $\times$ 6 methods, then the ablation on
+seed 0) produced 2,850 layouts. Summed per-layout time is 11.4 hours, of which 3.4 are counted
+twice because the noise search + geometric fix row reuses the noise-search layouts; distinct
+generator time was about 8.0 hours (best-of-$K$ 3.44, noise search 3.41, ablation 0.85,
+baselines 0.30). Wall-clock time was longer because the run was stopped and resumed: an early
+attempt with a second CPU worker slowed the GPU worker 2.5$\times$ and was abandoned, and the test
+set was then reduced to 150 plans to fit before the deadline.
+
+\section{Results over all 150 test plans}
+\label{app:all}
+Table~\ref{tab:all} pools the two test groups of Table~\ref{tab:main}; it is the table shown in
+the progress presentation and is generated by \texttt{scripts/make\_tables.py}.
+
+\begin{table}[h]
+\centering
+\caption{Every metric over all 150 test plans (450 layouts per method), mean $\pm$ s.d.\ over
+three seeds; columns as in Table~\ref{tab:main}.}
+\label{tab:all}
+\small\setlength{\tabcolsep}{3.5pt}
+\resizebox{\textwidth}{!}{\input{table_all.tex}}
+\end{table}
+
+\end{document}

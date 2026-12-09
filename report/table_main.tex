@@ -1,0 +1,23 @@
+\begin{tabular}{lrrrrrrrr}
+\toprule
+Method & Overlap$\downarrow$ & Conn.$\uparrow$ & Door$\uparrow$ & Miss.$\downarrow$ & All sat.$\uparrow$ & Rect. & Div. & Time (s) \\
+\midrule
+\multicolumn{9}{l}{\emph{8 rooms (held-out size), 75 plans}} \\
+HG++ single pass & 66.2 $\pm$ 2.0 & 87.9 $\pm$ 1.2 & 82.2 $\pm$ 0.3 & 0.3 $\pm$ 0.1 & 11.1 $\pm$ 2.8 & 88.0 $\pm$ 0.5 & 86.0 & 0.1 $\pm$ 0.0 \\
+HG++ (baseline) & 10.7 $\pm$ 4.0 & 94.0 $\pm$ 0.3 & 87.8 $\pm$ 0.9 & 0.3 $\pm$ 0.0 & 56.9 $\pm$ 3.4 & 88.6 $\pm$ 0.5 & 89.0 & 1.3 $\pm$ 0.0 \\
+HG++ + geometric fix & 0.0 $\pm$ 0.0 & 93.9 $\pm$ 0.4 & 87.5 $\pm$ 0.9 & 0.3 $\pm$ 0.0 & 64.0 $\pm$ 1.3 & 88.7 $\pm$ 0.5 & 89.0 & 1.3 $\pm$ 0.0 \\
+Best-of-K ($K{=}24$) & 4.4 $\pm$ 1.5 & 100.0 $\pm$ 0.0 & 99.3 $\pm$ 0.0 & 0.0 $\pm$ 0.0 & 95.6 $\pm$ 1.5 & 89.2 $\pm$ 0.2 & 86.8 & 32.4 $\pm$ 0.4 \\
+Noise search & 7.1 $\pm$ 0.8 & 99.1 $\pm$ 0.4 & 95.9 $\pm$ 0.6 & 0.1 $\pm$ 0.0 & 86.2 $\pm$ 3.1 & 88.1 $\pm$ 0.2 & 89.0 & 27.9 $\pm$ 0.2 \\
+Noise search, overlap only & 0.0 & 93.5 & 86.8 & 0.3 & 61.3 & 90.5 & -- & 24.3 \\
+Noise search + geometric fix & 0.0 $\pm$ 0.0 & 98.8 $\pm$ 0.5 & 95.7 $\pm$ 0.6 & 0.1 $\pm$ 0.0 & 91.6 $\pm$ 3.1 & 88.1 $\pm$ 0.3 & 89.1 & 27.9 $\pm$ 0.2 \\
+\midrule
+\multicolumn{9}{l}{\emph{5--7 rooms, 75 plans}} \\
+HG++ single pass & 36.4 $\pm$ 10.0 & 91.5 $\pm$ 0.2 & 82.6 $\pm$ 0.1 & 0.2 $\pm$ 0.0 & 39.6 $\pm$ 4.3 & 89.1 $\pm$ 0.5 & 84.4 & 0.1 $\pm$ 0.0 \\
+HG++ (baseline) & 5.3 $\pm$ 1.3 & 94.5 $\pm$ 1.6 & 88.0 $\pm$ 1.5 & 0.2 $\pm$ 0.1 & 68.9 $\pm$ 7.3 & 88.5 $\pm$ 1.0 & 88.0 & 0.7 $\pm$ 0.0 \\
+HG++ + geometric fix & 0.0 $\pm$ 0.0 & 94.3 $\pm$ 1.6 & 87.9 $\pm$ 1.4 & 0.2 $\pm$ 0.1 & 72.0 $\pm$ 7.1 & 88.5 $\pm$ 1.0 & 88.0 & 0.7 $\pm$ 0.0 \\
+Best-of-K ($K{=}24$) & 0.9 $\pm$ 0.8 & 100.0 $\pm$ 0.0 & 99.9 $\pm$ 0.1 & 0.0 $\pm$ 0.0 & 99.1 $\pm$ 0.8 & 92.1 $\pm$ 0.3 & 81.8 & 17.5 $\pm$ 0.1 \\
+Noise search & 1.3 $\pm$ 0.0 & 99.1 $\pm$ 0.8 & 96.2 $\pm$ 1.3 & 0.0 $\pm$ 0.0 & 93.8 $\pm$ 5.0 & 89.6 $\pm$ 0.8 & 87.2 & 15.8 $\pm$ 0.7 \\
+Noise search, overlap only & 0.0 & 94.2 & 86.5 & 0.2 & 73.3 & 89.9 & -- & 15.0 \\
+Noise search + geometric fix & 0.0 $\pm$ 0.0 & 99.0 $\pm$ 0.8 & 96.1 $\pm$ 1.3 & 0.0 $\pm$ 0.0 & 94.7 $\pm$ 4.8 & 89.6 $\pm$ 0.8 & 87.2 & 15.8 $\pm$ 0.7 \\
+\bottomrule
+\end{tabular}
