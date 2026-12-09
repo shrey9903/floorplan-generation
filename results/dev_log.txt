@@ -1,0 +1,6 @@
+[1/40] plan 14608 done, elapsed 1.1 min
+[2/40] plan 6638 done, elapsed 2.9 min
+[3/40] plan 68727 done, elapsed 4.8 min
+[4/40] plan 38510 done, elapsed 6.3 min
+[5/40] plan 23424 done, elapsed 10.3 min
+[6/40] plan 2186 done, elapsed 11.9 min
